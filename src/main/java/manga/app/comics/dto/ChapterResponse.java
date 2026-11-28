@@ -1,0 +1,22 @@
+package manga.app.comics.dto;
+
+import java.time.LocalDateTime;
+
+import lombok.Getter;
+
+@Getter
+public class ChapterResponse {
+    private Long id;
+    private Long mangaId;
+    private Integer chapterNumber;
+    private String title;
+    private LocalDateTime createdAt;
+    public ChapterResponse(Long id,Long mangaId, Integer chapterNumber,String title,LocalDateTime createdAt)
+    {
+        this.id = id;
+        this.mangaId = mangaId;
+        this.chapterNumber = chapterNumber;
+        this.title = title;
+        this.createdAt = createdAt;
+    }
+}
