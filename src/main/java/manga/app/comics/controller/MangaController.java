@@ -1,9 +1,9 @@
 package manga.app.comics.controller;
 
+import java.net.URI;
 import java.security.Principal;
 import java.util.List;
 
-import org.springframework.core.io.Resource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -20,7 +20,6 @@ import org.springframework.web.multipart.MultipartFile;
 
 import manga.app.comics.dto.MangaResponse;
 import manga.app.comics.service.MangaService;
-import manga.app.comics.service.MangaService.CoverResource;
 
 @RestController
 @RequestMapping("/api/v1/manga")
@@ -57,11 +56,11 @@ public class MangaController {
     }
 
     @GetMapping("/{id}/cover")
-    public ResponseEntity<Resource> getMangaCover(@PathVariable Long id) {
-        CoverResource cover = mangaService.getMangaCover(id);
-        return ResponseEntity.ok()
-                .contentType(cover.mediaType())
-                .body(cover.resource());
+    public ResponseEntity<Void> getMangaCover(@PathVariable Long id) {
+        String coverUrl = mangaService.getMangaCoverUrl(id);
+        return ResponseEntity.status(HttpStatus.FOUND)
+                .location(URI.create(coverUrl))
+                .build();
     }
 
     @PreAuthorize("hasAnyRole('CREATOR', 'ADMIN')")

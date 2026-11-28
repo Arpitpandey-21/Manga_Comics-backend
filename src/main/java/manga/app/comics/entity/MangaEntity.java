@@ -27,9 +27,9 @@ public class MangaEntity {
     private String description;
     @Column(nullable = false)
     private String creatorUsername;
-    @Column(nullable = true)
+    @Column(nullable = true, length = 1000)
     private String coverImageUrl;
-    @Column(nullable = true)
+    @Column(nullable = true, length = 1000)
     private String coverPath;
     @Enumerated(EnumType.STRING)
     private MangaStatus status;

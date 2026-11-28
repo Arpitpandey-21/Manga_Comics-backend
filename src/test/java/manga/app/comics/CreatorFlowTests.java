@@ -1,20 +1,22 @@
 package manga.app.comics;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -24,6 +26,7 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -37,13 +40,16 @@ import manga.app.comics.entity.UserEntity;
 import manga.app.comics.repository.ChapterRepository;
 import manga.app.comics.repository.MangaRepository;
 import manga.app.comics.repository.UserRepository;
+import manga.app.comics.service.CloudinaryStorageService;
 import manga.app.comics.service.JwtService;
 
 @SpringBootTest
 class CreatorFlowTests {
 
-    @TempDir
-    static Path tempDir;
+    private static final String MOCK_COVER_URL =
+            "https://res.cloudinary.com/demo/image/upload/v1/flipleaf/covers/test_cover.png";
+    private static final String MOCK_CHAPTER_URL =
+            "https://res.cloudinary.com/demo/image/upload/v1/flipleaf/chapters/test_ch1.pdf";
 
     @DynamicPropertySource
     static void registerTestProperties(DynamicPropertyRegistry registry) {
@@ -52,9 +58,10 @@ class CreatorFlowTests {
         registry.add("spring.datasource.username", () -> "sa");
         registry.add("spring.datasource.password", () -> "");
         registry.add("spring.jpa.hibernate.ddl-auto", () -> "create-drop");
-        registry.add("app.upload.dir", () -> tempDir.resolve("chapters").toString());
-        registry.add("app.cover.upload.dir", () -> tempDir.resolve("covers").toString());
     }
+
+    @MockitoBean
+    private CloudinaryStorageService cloudinaryStorageService;
 
     @Autowired
     private WebApplicationContext context;
@@ -173,6 +180,9 @@ class CreatorFlowTests {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.message").exists());
 
+        when(cloudinaryStorageService.uploadCoverImage(any())).thenReturn(MOCK_COVER_URL);
+        when(cloudinaryStorageService.uploadChapterPdf(any())).thenReturn(MOCK_CHAPTER_URL);
+
         // Valid PNG magic bytes
         byte[] pngBytes = new byte[] { (byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00 };
         MockMultipartFile validPng = new MockMultipartFile("cover", "cover.png", "image/png", pngBytes);
@@ -193,13 +203,12 @@ class CreatorFlowTests {
         JsonNode createdManga = objectMapper.readTree(createResult.getResponse().getContentAsString());
         long mangaId = createdManga.get("id").asLong();
         String coverUrl = createdManga.get("coverImageUrl").asText();
-        assertThat(coverUrl).isEqualTo("/api/v1/manga/" + mangaId + "/cover");
+        assertThat(coverUrl).isEqualTo(MOCK_COVER_URL);
 
-        // Public cover endpoint serves image bytes
-        mockMvc.perform(get(coverUrl))
-                .andExpect(status().isOk())
-                .andExpect(content().contentType(MediaType.IMAGE_PNG))
-                .andExpect(content().bytes(pngBytes));
+        // Legacy cover endpoint redirects (302 Found) to Cloudinary CDN URL
+        mockMvc.perform(get("/api/v1/manga/" + mangaId + "/cover"))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, MOCK_COVER_URL));
 
         // Creator 2 sees 0 series in /api/creator/manga, Creator 1 sees 1
         mockMvc.perform(get("/api/creator/manga")
@@ -223,9 +232,19 @@ class CreatorFlowTests {
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + creator1Jwt))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.chapterNumber").value(1))
+                .andExpect(jsonPath("$.pdfUrl").value(MOCK_CHAPTER_URL))
                 .andReturn();
 
         long chapterId = objectMapper.readTree(chResult.getResponse().getContentAsString()).get("id").asLong();
+
+        // Chapter list exposes direct Cloudinary URL for accessible preview chapter, and PDF endpoint 302-redirects
+        mockMvc.perform(get("/api/v1/manga/" + mangaId + "/chapters"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].pdfUrl").value(MOCK_CHAPTER_URL));
+
+        mockMvc.perform(get("/api/v1/manga/" + mangaId + "/chapters/" + chapterId + "/pdf"))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, MOCK_CHAPTER_URL));
 
         // Creator hub reflects chapterCount == 1
         mockMvc.perform(get("/api/creator/manga")
@@ -246,11 +265,13 @@ class CreatorFlowTests {
         mockMvc.perform(delete("/api/v1/manga/" + mangaId + "/chapters/" + chapterId)
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + creator1Jwt))
                 .andExpect(status().isNoContent());
+        verify(cloudinaryStorageService).deleteByUrl(MOCK_CHAPTER_URL);
 
         // Admin override can delete Creator 1's manga
         mockMvc.perform(delete("/api/v1/manga/" + mangaId)
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminJwt))
                 .andExpect(status().isNoContent());
+        verify(cloudinaryStorageService).deleteByUrl(MOCK_COVER_URL);
 
         mockMvc.perform(get("/api/v1/manga/" + mangaId))
                 .andExpect(status().isNotFound());

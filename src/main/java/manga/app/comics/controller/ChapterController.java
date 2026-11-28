@@ -1,8 +1,8 @@
 package manga.app.comics.controller;
 
+import java.net.URI;
 import java.util.List;
 
-import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -20,6 +20,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import manga.app.comics.dto.ChapterResponse;
 import manga.app.comics.service.ChapterService;
+import manga.app.comics.service.ChapterService.ChapterPdfTarget;
 
 @RestController
 @RequestMapping("/api/v1/manga")
@@ -47,22 +48,29 @@ public class ChapterController {
 
     // Public: Saare chapters ki list order mein dikhegi
     @GetMapping("/{mangaId}/chapters")
-    public ResponseEntity<List<ChapterResponse>> getChapters(@PathVariable Long mangaId) {
-        List<ChapterResponse> chapters = chapterService.getChaptersByMangaId(mangaId);
+    public ResponseEntity<List<ChapterResponse>> getChapters(
+            @PathVariable Long mangaId,
+            Authentication authentication) {
+        List<ChapterResponse> chapters = chapterService.getChaptersByMangaId(mangaId, authentication);
         return ResponseEntity.ok(chapters);
     }
 
     // Chapter 1-3 public preview, Chapter 4+ ke liye login required
     @GetMapping("/{mangaId}/chapters/{chapterId}/pdf")
-    public ResponseEntity<Resource> viewChapterPdf(
+    public ResponseEntity<?> viewChapterPdf(
             @PathVariable Long mangaId,
             @PathVariable Long chapterId,
             Authentication authentication) {
-        Resource pdfResource = chapterService.getChapterPdf(mangaId, chapterId, authentication);
+        ChapterPdfTarget target = chapterService.getChapterPdfTarget(mangaId, chapterId, authentication);
+        if (target.redirectUrl() != null) {
+            return ResponseEntity.status(HttpStatus.FOUND)
+                    .location(URI.create(target.redirectUrl()))
+                    .build();
+        }
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_PDF)
                 .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"chapter_" + chapterId + ".pdf\"")
-                .body(pdfResource);
+                .body(target.resource());
     }
 
     @PreAuthorize("hasAnyRole('CREATOR', 'ADMIN')")

@@ -23,8 +23,8 @@ public class ChapterEntity {
     private Integer chapterNumber;
     @Column(nullable = false)
     private String title;
-    // Stores the PDF path; the PDF content remains on disk.
-    @Column(nullable = false)
+    // Stores the Cloudinary PDF URL (or legacy path).
+    @Column(nullable = false, length = 1000)
     private String pdfPath;
     // Each chapter belongs to one manga.
     @ManyToOne(fetch = FetchType.LAZY)

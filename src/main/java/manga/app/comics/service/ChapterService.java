@@ -3,14 +3,10 @@ package manga.app.comics.service;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.MalformedURLException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.util.List;
-import java.util.UUID;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpStatus;
@@ -23,6 +19,8 @@ import org.springframework.web.server.ResponseStatusException;
 import manga.app.comics.dto.ChapterResponse;
 import manga.app.comics.entity.ChapterEntity;
 import manga.app.comics.entity.MangaEntity;
+import manga.app.comics.exception.LoginRequiredException;
+import manga.app.comics.exception.PaymentRequiredException;
 import manga.app.comics.repository.ChapterRepository;
 import manga.app.comics.repository.MangaRepository;
 
@@ -32,17 +30,20 @@ public class ChapterService {
     private final MangaRepository mangaRepository;
     private final ChapterRepository chapterRepository;
     private final ManualPaymentService manualPaymentService;
-    private final Path uploadRoot;
+    private final CloudinaryStorageService cloudinaryStorageService;
+
+    public record ChapterPdfTarget(String redirectUrl, Resource resource) {
+    }
 
     public ChapterService(
             MangaRepository mangaRepository,
             ChapterRepository chapterRepository,
             ManualPaymentService manualPaymentService,
-            @Value("${app.upload.dir:uploads/chapters}") String uploadDir) {
+            CloudinaryStorageService cloudinaryStorageService) {
         this.mangaRepository = mangaRepository;
         this.chapterRepository = chapterRepository;
         this.manualPaymentService = manualPaymentService;
-        this.uploadRoot = Paths.get(uploadDir).toAbsolutePath().normalize();
+        this.cloudinaryStorageService = cloudinaryStorageService;
     }
 
     public ChapterResponse uploadChapter(
@@ -86,27 +87,15 @@ public class ChapterService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Only genuine PDF files are allowed");
         }
 
-        // Safe UUID filename + Path Traversal Lock
-        String uniqueFileName = mangaId + "_ch" + chapterNumber + "_" + UUID.randomUUID() + ".pdf";
-        Path targetPath = uploadRoot.resolve(uniqueFileName).normalize();
-        if (!targetPath.startsWith(uploadRoot)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid file storage path");
-        }
+        String secureUrl = cloudinaryStorageService.uploadChapterPdf(file);
 
-        try {
-            Files.createDirectories(uploadRoot);
-            Files.copy(file.getInputStream(), targetPath, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
-            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to store PDF file", e);
-        }
-
-        // DB Save + Failure par orphan PDF delete
+        // DB Save + Failure par orphan Cloudinary PDF delete
         try {
             ChapterEntity chapter = new ChapterEntity();
             chapter.setManga(manga);
             chapter.setChapterNumber(chapterNumber);
             chapter.setTitle(title.trim());
-            chapter.setPdfPath(targetPath.toString());
+            chapter.setPdfPath(secureUrl);
 
             ChapterEntity saved = chapterRepository.save(chapter);
             return new ChapterResponse(
@@ -114,21 +103,22 @@ public class ChapterService {
                     manga.getId(),
                     saved.getChapterNumber(),
                     saved.getTitle(),
-                    saved.getCreatedAt()
-            );
+                    saved.getCreatedAt(),
+                    saved.getPdfPath());
         } catch (Exception e) {
-            try {
-                Files.deleteIfExists(targetPath);
-            } catch (IOException ignored) {
-            }
+            cloudinaryStorageService.deleteByUrl(secureUrl);
             throw e;
         }
     }
 
     public List<ChapterResponse> getChaptersByMangaId(Long mangaId) {
-        if (!mangaRepository.existsById(mangaId)) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Manga not found");
-        }
+        return getChaptersByMangaId(mangaId, null);
+    }
+
+    public List<ChapterResponse> getChaptersByMangaId(Long mangaId, Authentication authentication) {
+        MangaEntity manga = mangaRepository.findById(mangaId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Manga not found"));
+
         return chapterRepository.findByMangaIdOrderByChapterNumberAsc(mangaId)
                 .stream()
                 .map(ch -> new ChapterResponse(
@@ -136,12 +126,12 @@ public class ChapterService {
                         mangaId,
                         ch.getChapterNumber(),
                         ch.getTitle(),
-                        ch.getCreatedAt()
-                ))
+                        ch.getCreatedAt(),
+                        resolveAccessiblePdfUrl(manga, ch, authentication)))
                 .toList();
     }
 
-    public Resource getChapterPdf(Long mangaId, Long chapterId, Authentication authentication) {
+    public ChapterPdfTarget getChapterPdfTarget(Long mangaId, Long chapterId, Authentication authentication) {
         ChapterEntity chapter = chapterRepository.findById(chapterId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Chapter not found"));
 
@@ -153,13 +143,22 @@ public class ChapterService {
         // Dynamic free limit + Manual UPI paywall access guard
         manualPaymentService.verifyChapterAccess(chapter.getManga(), chapter.getChapterNumber(), authentication);
 
+        String pdfLocation = chapter.getPdfPath();
+        if (CloudinaryStorageService.isHttpUrl(pdfLocation)) {
+            return new ChapterPdfTarget(pdfLocation.trim(), null);
+        }
+
+        if (pdfLocation == null || pdfLocation.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "PDF file not found");
+        }
+
         try {
-            Path filePath = Paths.get(chapter.getPdfPath()).toAbsolutePath().normalize();
+            Path filePath = Paths.get(pdfLocation).toAbsolutePath().normalize();
             Resource resource = new UrlResource(filePath.toUri());
             if (!resource.exists() || !resource.isReadable()) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "PDF file not found on disk");
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "PDF file not found");
             }
-            return resource;
+            return new ChapterPdfTarget(null, resource);
         } catch (MalformedURLException e) {
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Invalid file path", e);
         }
@@ -185,13 +184,23 @@ public class ChapterService {
                     "You are not allowed to delete this chapter");
         }
 
-        String pdfPath = chapter.getPdfPath();
+        String pdfUrl = chapter.getPdfPath();
         chapterRepository.delete(chapter);
-        if (pdfPath != null && !pdfPath.isBlank()) {
-            try {
-                Files.deleteIfExists(Paths.get(pdfPath).toAbsolutePath().normalize());
-            } catch (IOException ignored) {
-            }
+        cloudinaryStorageService.deleteByUrl(pdfUrl);
+    }
+
+    private String resolveAccessiblePdfUrl(
+            MangaEntity manga,
+            ChapterEntity chapter,
+            Authentication authentication) {
+        if (!CloudinaryStorageService.isHttpUrl(chapter.getPdfPath())) {
+            return null;
+        }
+        try {
+            manualPaymentService.verifyChapterAccess(manga, chapter.getChapterNumber(), authentication);
+            return chapter.getPdfPath().trim();
+        } catch (LoginRequiredException | PaymentRequiredException ex) {
+            return null;
         }
     }
 

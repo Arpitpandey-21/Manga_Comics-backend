@@ -2,22 +2,12 @@ package manga.app.comics.service;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.MalformedURLException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
 
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.io.Resource;
-import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -38,18 +28,15 @@ public class MangaService {
 
     private final MangaRepository mangaRepository;
     private final ChapterRepository chapterRepository;
-    private final Path coverUploadRoot;
-
-    public record CoverResource(Resource resource, MediaType mediaType) {
-    }
+    private final CloudinaryStorageService cloudinaryStorageService;
 
     public MangaService(
             MangaRepository mangaRepository,
             ChapterRepository chapterRepository,
-            @Value("${app.cover.upload.dir:uploads/covers}") String coverUploadDir) {
+            CloudinaryStorageService cloudinaryStorageService) {
         this.mangaRepository = mangaRepository;
         this.chapterRepository = chapterRepository;
-        this.coverUploadRoot = Paths.get(coverUploadDir).toAbsolutePath().normalize();
+        this.cloudinaryStorageService = cloudinaryStorageService;
     }
 
     @Transactional
@@ -72,20 +59,9 @@ public class MangaService {
         }
 
         MangaStatus status = parseStatus(statusRaw);
-        String extension = validateAndDetectCoverExtension(cover);
+        validateCoverImage(cover);
 
-        String uniqueFileName = UUID.randomUUID() + extension;
-        Path targetPath = coverUploadRoot.resolve(uniqueFileName).normalize();
-        if (!targetPath.startsWith(coverUploadRoot)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid cover storage path");
-        }
-
-        try {
-            Files.createDirectories(coverUploadRoot);
-            Files.copy(cover.getInputStream(), targetPath, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
-            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to store cover image", e);
-        }
+        String secureUrl = cloudinaryStorageService.uploadCoverImage(cover);
 
         try {
             MangaEntity manga = new MangaEntity();
@@ -94,14 +70,13 @@ public class MangaService {
             manga.setDescription(description != null && !description.isBlank() ? description.trim() : null);
             manga.setCreatorUsername(creatorEmail);
             manga.setStatus(status);
-            manga.setCoverPath(targetPath.toString());
+            manga.setCoverImageUrl(secureUrl);
+            manga.setCoverPath(secureUrl);
 
             MangaEntity savedManga = mangaRepository.save(manga);
-            savedManga.setCoverImageUrl("/api/v1/manga/" + savedManga.getId() + "/cover");
-            savedManga = mangaRepository.save(savedManga);
             return mapToDto(savedManga, 0L);
         } catch (Exception e) {
-            deleteFileQuietly(targetPath.toString());
+            cloudinaryStorageService.deleteByUrl(secureUrl);
             throw e;
         }
     }
@@ -127,25 +102,15 @@ public class MangaService {
         return mapToDto(manga, count);
     }
 
-    public CoverResource getMangaCover(Long id) {
+    public String getMangaCoverUrl(Long id) {
         MangaEntity manga = mangaRepository.findById(id)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Manga not found"));
 
-        if (manga.getCoverPath() == null || manga.getCoverPath().isBlank()) {
+        String coverUrl = resolveDirectCoverUrl(manga);
+        if (!CloudinaryStorageService.isHttpUrl(coverUrl)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Cover image not found");
         }
-
-        try {
-            Path filePath = Paths.get(manga.getCoverPath()).toAbsolutePath().normalize();
-            Resource resource = new UrlResource(filePath.toUri());
-            if (!resource.exists() || !resource.isReadable()) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Cover image not found on disk");
-            }
-            MediaType mediaType = resolveImageMediaType(filePath.getFileName().toString());
-            return new CoverResource(resource, mediaType);
-        } catch (MalformedURLException e) {
-            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Invalid cover file path", e);
-        }
+        return coverUrl.trim();
     }
 
     @Transactional
@@ -159,14 +124,14 @@ public class MangaService {
         }
 
         List<ChapterEntity> chapters = chapterRepository.findByMangaIdOrderByChapterNumberAsc(id);
-        List<String> pdfPaths = chapters.stream().map(ChapterEntity::getPdfPath).toList();
-        String coverPath = manga.getCoverPath();
+        List<String> pdfUrls = chapters.stream().map(ChapterEntity::getPdfPath).toList();
+        String coverUrl = resolveDirectCoverUrl(manga);
 
         chapterRepository.deleteAll(chapters);
         mangaRepository.delete(manga);
 
-        pdfPaths.forEach(this::deleteFileQuietly);
-        deleteFileQuietly(coverPath);
+        pdfUrls.forEach(cloudinaryStorageService::deleteByUrl);
+        cloudinaryStorageService.deleteByUrl(coverUrl);
     }
 
     private List<MangaResponse> mapListWithChapterCounts(List<MangaEntity> mangaList) {
@@ -196,7 +161,7 @@ public class MangaService {
         }
     }
 
-    private String validateAndDetectCoverExtension(MultipartFile cover) {
+    private void validateCoverImage(MultipartFile cover) {
         if (cover == null || cover.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Cover image file is required");
         }
@@ -217,13 +182,13 @@ public class MangaService {
         }
 
         if ("image/jpeg".equals(contentType) && isJpegMagicBytes(header, bytesRead)) {
-            return ".jpg";
+            return;
         }
         if ("image/png".equals(contentType) && isPngMagicBytes(header, bytesRead)) {
-            return ".png";
+            return;
         }
         if ("image/webp".equals(contentType) && isWebpMagicBytes(header, bytesRead)) {
-            return ".webp";
+            return;
         }
 
         throw new ResponseStatusException(
@@ -256,31 +221,20 @@ public class MangaService {
                 && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P';
     }
 
-    private MediaType resolveImageMediaType(String fileName) {
-        String lower = fileName.toLowerCase(Locale.ROOT);
-        if (lower.endsWith(".png")) {
-            return MediaType.IMAGE_PNG;
-        }
-        if (lower.endsWith(".webp")) {
-            return MediaType.parseMediaType("image/webp");
-        }
-        return MediaType.IMAGE_JPEG;
-    }
-
     private boolean hasRoleAdmin(Authentication authentication) {
         return authentication != null
                 && authentication.getAuthorities().stream()
                         .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
     }
 
-    private void deleteFileQuietly(String filePath) {
-        if (filePath == null || filePath.isBlank()) {
-            return;
+    private String resolveDirectCoverUrl(MangaEntity manga) {
+        if (CloudinaryStorageService.isHttpUrl(manga.getCoverImageUrl())) {
+            return manga.getCoverImageUrl().trim();
         }
-        try {
-            Files.deleteIfExists(Paths.get(filePath).toAbsolutePath().normalize());
-        } catch (IOException ignored) {
+        if (CloudinaryStorageService.isHttpUrl(manga.getCoverPath())) {
+            return manga.getCoverPath().trim();
         }
+        return manga.getCoverImageUrl();
     }
 
     private MangaResponse mapToDto(MangaEntity manga, long chapterCount) {
@@ -290,7 +244,7 @@ public class MangaService {
         response.setAuthor(manga.getAuthor());
         response.setDescription(manga.getDescription());
         response.setCreatorUsername(manga.getCreatorUsername());
-        response.setCoverImageUrl(manga.getCoverImageUrl());
+        response.setCoverImageUrl(resolveDirectCoverUrl(manga));
         response.setStatus(manga.getStatus());
         response.setChapterCount(chapterCount);
         response.setCreatedAt(manga.getCreatedAt());
