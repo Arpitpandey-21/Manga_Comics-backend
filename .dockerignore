@@ -1,0 +1,7 @@
+target/
+.git/
+.gitignore
+.vscode/
+uploads/
+src/main/resources/application.properties
+*.md
